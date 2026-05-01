@@ -202,6 +202,43 @@ async def test_successful_request_uses_fixed_api_session(aiohttp_client, mock_ag
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
+async def test_json_request_forwards_max_tokens(aiohttp_client, mock_agent) -> None:
+    app = create_app(mock_agent, model_name="test-model")
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+        },
+    )
+
+    assert resp.status == 200
+    call_kwargs = mock_agent.process_direct.call_args.kwargs
+    assert call_kwargs["max_tokens"] == 16
+
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+@pytest.mark.asyncio
+async def test_invalid_max_tokens_returns_400(aiohttp_client, mock_agent) -> None:
+    app = create_app(mock_agent, model_name="test-model")
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 0,
+        },
+    )
+
+    assert resp.status == 400
+    body = await resp.json()
+    assert "max_tokens" in body["error"]["message"]
+    mock_agent.process_direct.assert_not_called()
+
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+@pytest.mark.asyncio
 async def test_followup_requests_share_same_session_key(aiohttp_client) -> None:
     call_log: list[str] = []
 
@@ -409,7 +446,15 @@ async def test_process_direct_accepts_media() -> None:
 
     captured_msg = None
 
-    async def fake_process(msg, *, session_key="", on_progress=None, on_stream=None, on_stream_end=None):
+    async def fake_process(
+        msg,
+        *,
+        session_key="",
+        on_progress=None,
+        on_stream=None,
+        on_stream_end=None,
+        max_tokens=None,
+    ):
         nonlocal captured_msg
         captured_msg = msg
         return None
@@ -425,3 +470,43 @@ async def test_process_direct_accepts_media() -> None:
     assert captured_msg is not None
     assert captured_msg.media == ["/tmp/image.png", "/tmp/report.pdf"]
     assert captured_msg.content == "analyze this"
+
+
+@pytest.mark.asyncio
+async def test_process_direct_forwards_generation_overrides() -> None:
+    """OpenAI API generation limits should reach the agent runner."""
+    from nanobot.agent.loop import AgentLoop
+    from nanobot.agent.runner import AgentRunResult
+
+    loop = AgentLoop.__new__(AgentLoop)
+    loop._connect_mcp = AsyncMock()
+    loop._extra_hooks = []
+    loop.tools = MagicMock()
+    loop.model = "test-model"
+    loop.max_iterations = 1
+    loop.max_tool_result_chars = 1000
+    loop.workspace = None
+    loop.context_window_tokens = None
+    loop.context_block_limit = None
+    loop.provider_retry_mode = "standard"
+    captured_spec = None
+
+    async def fake_run(spec):
+        nonlocal captured_spec
+        captured_spec = spec
+        return AgentRunResult(
+            final_content="ok",
+            messages=[],
+            stop_reason="completed",
+        )
+
+    loop.runner = MagicMock()
+    loop.runner.run = fake_run
+
+    await loop._run_agent_loop(
+        [{"role": "user", "content": "hello"}],
+        max_tokens=16,
+    )
+
+    assert captured_spec is not None
+    assert captured_spec.max_tokens == 16
